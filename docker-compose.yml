@@ -1,0 +1,65 @@
+services:
+  postgres:
+    image: postgis/postgis:16-3.4
+    environment: { POSTGRES_USER: roadx, POSTGRES_PASSWORD: roadx_dev_password, POSTGRES_DB: roadx }
+    ports: ["5432:5432"]
+    volumes: ["pgdata:/var/lib/postgresql/data", "./infra/db/migrations:/docker-entrypoint-initdb.d:ro"]
+    healthcheck: { test: ["CMD-SHELL", "pg_isready -U roadx -d roadx"], interval: 5s, timeout: 5s, retries: 20 }
+  redis:
+    image: redis:7-alpine
+    ports: ["6379:6379"]
+  rabbitmq:
+    image: rabbitmq:3-management-alpine
+    environment: { RABBITMQ_DEFAULT_USER: roadx, RABBITMQ_DEFAULT_PASS: roadx_dev_password }
+    ports: ["5672:5672", "15672:15672"]
+  identity-service:
+    build:
+      context: .
+      dockerfile: services/identity/Dockerfile
+    env_file: .env
+    environment: { PORT: 3001 }
+    depends_on: { postgres: { condition: service_healthy }, rabbitmq: { condition: service_started } }
+    ports: ["3001:3001"]
+  domain-service:
+    build:
+      context: .
+      dockerfile: services/domain/Dockerfile
+    env_file: .env
+    environment: { PORT: 3002 }
+    depends_on: { postgres: { condition: service_healthy }, rabbitmq: { condition: service_started } }
+    ports: ["3002:3002"]
+  realtime-service:
+    build:
+      context: .
+      dockerfile: services/realtime/Dockerfile
+    env_file: .env
+    environment: { PORT: 3003 }
+    depends_on: [redis]
+    ports: ["3003:3003"]
+  ai-service:
+    build:
+      context: .
+      dockerfile: services/ai/Dockerfile
+    env_file: .env
+    ports: ["8000:8000"]
+  route-service:
+    build:
+      context: .
+      dockerfile: services/route/Dockerfile
+    env_file: .env
+    ports: ["8001:8001"]
+  worker:
+    build:
+      context: .
+      dockerfile: services/worker/Dockerfile
+    env_file: .env
+    depends_on: [rabbitmq]
+  gateway:
+    build:
+      context: .
+      dockerfile: services/gateway/Dockerfile
+    env_file: .env
+    environment: { PORT: 3000 }
+    depends_on: [identity-service, domain-service, ai-service, route-service]
+    ports: ["3000:3000"]
+volumes: { pgdata: {}}

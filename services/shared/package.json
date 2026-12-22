@@ -1,0 +1,1 @@
+{"name":"@roadx/shared","version":"1.0.0","private":true,"main":"src/index.js","dependencies":{"pg":"^8.13.1","jsonwebtoken":"^9.0.2","bcryptjs":"^2.4.3","amqplib":"^0.10.5","zod":"^3.24.1"}}

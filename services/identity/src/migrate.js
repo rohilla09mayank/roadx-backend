@@ -1,0 +1,1 @@
+const fs=require('fs'),{db}=require('../shared/src');(async()=>{await db().query(fs.readFileSync('/app/migration.sql','utf8'));console.log('migration complete');process.exit(0)})().catch(e=>{console.error(e);process.exit(1)});
