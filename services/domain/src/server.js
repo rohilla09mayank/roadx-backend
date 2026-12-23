@@ -289,6 +289,133 @@ app.get('/rides/:id', asyncRoute(async (q, s) => {
     s.json(r.rows[0]);
 }));
 
+// List ride participants
+app.get('/rides/:id/participants', asyncRoute(async (q, s) => {
+
+    // 1. Verify ride and determine requester permissions
+    const rideResult = await db().query(`
+    SELECT id, organiser_id, settings
+    FROM rides.rides
+    WHERE id = $1
+`, [q.params.id]);
+
+    if (!rideResult.rowCount) {
+        return s.status(404).json({
+            error: {
+                code: 'RIDE_NOT_FOUND',
+                message: 'Ride not found'
+            }
+        });
+    }
+
+    const ride = rideResult.rows[0];
+
+    const isOrganiser = ride.organiser_id === q.user.sub;
+
+    // 2. Non-organisers must be accepted participants
+    if (!isOrganiser) {
+        const accessResult = await db().query(`
+            SELECT id
+            FROM rides.ride_participants
+            WHERE ride_id = $1
+              AND user_id = $2
+              AND status = 'accepted'
+        `, [q.params.id, q.user.sub]);
+
+        if (!accessResult.rowCount) {
+            return s.status(404).json({
+                error: {
+                    code: 'RIDE_NOT_FOUND',
+                    message: 'Ride not found or you do not have access'
+                }
+            });
+        }
+    }
+
+    // 3. Organiser sees all statuses.
+    // Accepted riders see accepted participants only.
+    const participantResult = await db().query(`
+        SELECT
+            p.id AS participant_id,
+            p.user_id,
+            p.role,
+            p.status,
+            p.joined_at,
+
+            u.display_name,
+            u.avatar_url,
+
+            rp.bio,
+            rp.home_city,
+            rp.riding_experience,
+            rp.riding_style,
+
+            COALESCE(vehicle_data.vehicles, '[]'::jsonb)
+                AS vehicles
+
+        FROM rides.ride_participants p
+
+        JOIN identity.users u
+            ON u.id = p.user_id
+
+        LEFT JOIN profiles.rider_profiles rp
+            ON rp.user_id = p.user_id
+
+        LEFT JOIN LATERAL (
+            SELECT jsonb_agg(
+                jsonb_build_object(
+                    'id', v.id,
+                    'vehicleType', v.vehicle_type,
+                    'make', v.make,
+                    'model', v.model,
+                    'year', v.year
+                )
+                ORDER BY v.created_at DESC
+            ) AS vehicles
+            FROM garage.vehicles v
+            WHERE v.user_id = p.user_id
+        ) vehicle_data ON true
+
+        WHERE p.ride_id = $1
+          AND (
+              $2::boolean = true
+              OR p.status = 'accepted'
+          )
+
+        ORDER BY
+            CASE WHEN p.role = 'organiser' THEN 0 ELSE 1 END,
+            p.joined_at ASC
+    `, [q.params.id, isOrganiser]);
+
+    // 4. Return participant list
+    // 4. Calculate participant capacity
+    const acceptedParticipants = participantResult.rows.filter(
+        participant => participant.status === 'accepted'
+    ).length;
+
+    const pendingRequests = isOrganiser
+        ? participantResult.rows.filter(
+            participant => participant.status === 'requested'
+        ).length
+        : undefined;
+
+    const maxParticipants = Number(ride.settings?.maxParticipants) || null;
+
+    const availableSlots = maxParticipants !== null
+        ? Math.max(0, maxParticipants - acceptedParticipants)
+        : null;
+
+    // 5. Return participant list and capacity
+    return s.json({
+        rideId: q.params.id,
+        maxParticipants,
+        acceptedParticipants,
+        pendingRequests,
+        availableSlots,
+        participants: participantResult.rows
+    });
+}));
+
 
 app.post('/rides/:id/join', asyncRoute(async (q, s) => {
     const client = await db().connect();
@@ -557,6 +684,198 @@ app.patch(
 );
 
 
+app.patch(
+    '/rides/:id/participants/:userId/role',
+    asyncRoute(async (q, s) => {
+        const { role } = q.body;
+
+        // 1. Validate requested role
+        if (!['head', 'tail', 'rider'].includes(role)) {
+            return s.status(400).json({
+                error: {
+                    code: 'VALIDATION',
+                    message: 'Role must be head, tail or rider'
+                }
+            });
+        }
+
+        const client = await db().connect();
+
+        try {
+            await client.query('BEGIN');
+
+            // 2. Lock ride and verify organiser ownership
+            const rideResult = await client.query(`
+                SELECT id, organiser_id
+                FROM rides.rides
+                WHERE id = $1
+                  AND organiser_id = $2
+                FOR UPDATE
+            `, [q.params.id, q.user.sub]);
+
+            if (!rideResult.rowCount) {
+                await client.query('ROLLBACK');
+
+                return s.status(404).json({
+                    error: {
+                        code: 'RIDE_NOT_FOUND',
+                        message: 'Ride not found or you do not have permission'
+                    }
+                });
+            }
+
+            // 3. Find the accepted participant
+            const participantResult = await client.query(`
+                SELECT id, user_id, role, status
+                FROM rides.ride_participants
+                WHERE ride_id = $1
+                  AND user_id = $2
+                  AND status = 'accepted'
+                  AND role IN ('rider', 'head', 'tail')
+                FOR UPDATE
+            `, [q.params.id, q.params.userId]);
+
+            if (!participantResult.rowCount) {
+                await client.query('ROLLBACK');
+
+                return s.status(404).json({
+                    error: {
+                        code: 'PARTICIPANT_NOT_FOUND',
+                        message: 'Accepted rider not found'
+                    }
+                });
+            }
+
+            // 4. If assigning Head or Tail, demote the previous holder
+            if (role === 'head' || role === 'tail') {
+                await client.query(`
+                    UPDATE rides.ride_participants
+                    SET role = 'rider'
+                    WHERE ride_id = $1
+                      AND role = $2
+                      AND status = 'accepted'
+                      AND user_id <> $3
+                `, [q.params.id, role, q.params.userId]);
+            }
+
+            // 5. Update target participant
+            const updateResult = await client.query(`
+                UPDATE rides.ride_participants
+                SET role = $1
+                WHERE ride_id = $2
+                  AND user_id = $3
+                  AND status = 'accepted'
+                RETURNING *
+            `, [role, q.params.id, q.params.userId]);
+
+            await client.query('COMMIT');
+
+            return s.json({
+                message: `Participant role updated to ${role}`,
+                participant: updateResult.rows[0]
+            });
+
+        } catch (error) {
+            await client.query('ROLLBACK');
+            throw error;
+        } finally {
+            client.release();
+        }
+    })
+);
+
+
+app.delete(
+    '/rides/:id/participants/:userId',
+    asyncRoute(async (q, s) => {
+        const client = await db().connect();
+
+        try {
+            await client.query('BEGIN');
+
+            // 1. Lock ride and verify organiser ownership
+            const rideResult = await client.query(`
+                SELECT id, organiser_id, status
+                FROM rides.rides
+                WHERE id = $1
+                  AND organiser_id = $2
+                FOR UPDATE
+            `, [q.params.id, q.user.sub]);
+
+            if (!rideResult.rowCount) {
+                await client.query('ROLLBACK');
+
+                return s.status(404).json({
+                    error: {
+                        code: 'RIDE_NOT_FOUND',
+                        message: 'Ride not found or you do not have permission'
+                    }
+                });
+            }
+
+            // 2. Prevent organiser from removing themselves
+            if (q.params.userId === q.user.sub) {
+                await client.query('ROLLBACK');
+
+                return s.status(400).json({
+                    error: {
+                        code: 'INVALID_OPERATION',
+                        message: 'Organiser cannot remove themselves from the ride'
+                    }
+                });
+            }
+
+            // 3. Find accepted participant
+            const participantResult = await client.query(`
+                SELECT id, user_id, role, status
+                FROM rides.ride_participants
+                WHERE ride_id = $1
+                  AND user_id = $2
+                  AND status = 'accepted'
+                FOR UPDATE
+            `, [q.params.id, q.params.userId]);
+
+            if (!participantResult.rowCount) {
+                await client.query('ROLLBACK');
+
+                return s.status(404).json({
+                    error: {
+                        code: 'PARTICIPANT_NOT_FOUND',
+                        message: 'Accepted participant not found'
+                    }
+                });
+            }
+
+            const participant = participantResult.rows[0];
+
+            // 4. Remove participation record only
+            await client.query(`
+                DELETE FROM rides.ride_participants
+                WHERE ride_id = $1
+                  AND user_id = $2
+                  AND status = 'accepted'
+            `, [q.params.id, q.params.userId]);
+
+            await client.query('COMMIT');
+
+            return s.json({
+                message: 'Participant removed successfully',
+                removedParticipant: {
+                    userId: participant.user_id,
+                    previousRole: participant.role
+                }
+            });
+
+        } catch (error) {
+            await client.query('ROLLBACK');
+            throw error;
+        } finally {
+            client.release();
+        }
+    })
+);
+
+
 // Cancel a published ride
 app.post('/rides/:id/cancel', asyncRoute(async (q, s) => {
     const r = await db().query(`
@@ -637,35 +956,65 @@ app.post('/rides/:id/complete', asyncRoute(async (q, s) => {
 app.get(
     '/rides/:id/participants/requests',
     asyncRoute(async (q, s) => {
+        // 1. Verify ride ownership
         const ride = await db().query(`
             SELECT id
             FROM rides.rides
             WHERE id = $1
-            AND organiser_id = $2
+              AND organiser_id = $2
         `, [q.params.id, q.user.sub]);
 
         if (!ride.rowCount) {
             return s.sendStatus(404);
         }
 
+        // 2. Fetch pending requests with rider profiles and vehicles
         const requests = await db().query(`
             SELECT
-                p.id,
+                p.id AS participant_id,
                 p.user_id,
                 p.status,
                 p.joined_at,
                 u.display_name,
-                u.email
+                u.avatar_url,
+                rp.bio,
+                rp.home_city,
+                rp.riding_experience,
+                rp.riding_style,
+                COALESCE(vehicle_data.vehicles, '[]'::jsonb) AS vehicles
             FROM rides.ride_participants p
-            JOIN identity.users u ON u.id = p.user_id
+            JOIN identity.users u
+                ON u.id = p.user_id
+            LEFT JOIN profiles.rider_profiles rp
+                ON rp.user_id = p.user_id
+            LEFT JOIN LATERAL (
+                SELECT jsonb_agg(
+                    jsonb_build_object(
+                        'id', v.id,
+                        'vehicleType', v.vehicle_type,
+                        'make', v.make,
+                        'model', v.model,
+                        'year', v.year
+                    )
+                    ORDER BY v.created_at DESC
+                ) AS vehicles
+                FROM garage.vehicles v
+                WHERE v.user_id = p.user_id
+            ) vehicle_data ON true
             WHERE p.ride_id = $1
-            AND p.status = 'requested'
+              AND p.status = 'requested'
             ORDER BY p.joined_at ASC
         `, [q.params.id]);
 
-        s.json(requests.rows);
+        // 3. Return structured response
+        return s.json({
+            rideId: q.params.id,
+            pendingRequests: requests.rowCount,
+            requests: requests.rows
+        });
     })
 );
+
 app.post('/rides/:id/location', asyncRoute(async (q, s) => { const b = q.body; if (typeof b.lat !== 'number' || typeof b.lng !== 'number') return s.status(400).json({ error: { code: 'VALIDATION', message: 'lat and lng required' } }); const p = await db().query(`SELECT 1 FROM rides.ride_participants WHERE ride_id=$1 AND user_id=$2 AND status='accepted'`, [q.params.id, q.user.sub]); if (!p.rowCount) return s.sendStatus(403); await db().query('INSERT INTO rides.location_events(ride_id,user_id,location,accuracy_m,speed_mps,heading,recorded_at) VALUES($1,$2,ST_SetSRID(ST_MakePoint($3,$4),4326)::geography,$5,$6,$7,$8)', [q.params.id, q.user.sub, b.lng, b.lat, b.accuracyM || null, b.speedMps || null, b.heading || null, b.recordedAt || new Date()]); s.status(202).json({ accepted: true }) }));
 app.post('/safety/sos', asyncRoute(async (q, s) => { const b = q.body; const r = await db().query(`INSERT INTO safety.sos_events(ride_id,user_id,location,message,status) VALUES($1,$2,CASE WHEN $3::float IS NULL THEN NULL ELSE ST_SetSRID(ST_MakePoint($4,$3),4326)::geography END,$5,'created') RETURNING id,status,created_at`, [b.rideId || null, q.user.sub, b.lat ?? null, b.lng ?? null, b.message || null]); s.status(202).json({ event: r.rows[0], delivery: 'not_configured', warning: 'This records an SOS request; it does not contact emergency services.' }) }));
 app.get('/journeys', asyncRoute(async (q, s) => s.json((await db().query('SELECT * FROM journeys.journeys WHERE user_id=$1 ORDER BY started_at DESC NULLS LAST', [q.user.sub])).rows)));
