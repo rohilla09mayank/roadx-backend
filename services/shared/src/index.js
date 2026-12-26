@@ -73,6 +73,38 @@ function auth(req, res, next) {
   }
 }
 
+
+function optionalAuth(req, res, next) {
+  try {
+    const header = req.headers.authorization || '';
+
+    if (!header) {
+      req.user = null;
+      return next();
+    }
+
+    if (!header.startsWith('Bearer ')) {
+      return res.status(401).json({
+        error: {
+          code: 'INVALID_AUTH_HEADER',
+          message: 'Authorization header must use Bearer token'
+        }
+      });
+    }
+
+    req.user = verify(header.slice(7));
+    next();
+  } catch (error) {
+    return res.status(401).json({
+      error: {
+        code: 'INVALID_TOKEN',
+        message: 'Token invalid or expired'
+      }
+    });
+  }
+}
+
+
 function requireRole(...allowedRoles) {
   return (req, res, next) => {
     if (!req.user || !allowedRoles.includes(req.user.role)) {
@@ -115,6 +147,7 @@ module.exports = {
   verify,
   hash,
   auth,
+  optionalAuth,
   requireRole,
   asyncRoute,
   errors

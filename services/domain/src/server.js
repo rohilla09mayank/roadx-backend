@@ -1,6 +1,126 @@
 const express = require('express');
-const { db, auth, requireRole, asyncRoute, errors } = require('../shared/src');
+const {
+    db,
+    auth,
+    optionalAuth,
+    requireRole,
+    asyncRoute,
+    errors
+} = require('../shared/src');
 const app = express(); app.use(express.json({ limit: '2mb' })); app.get('/health', (q, s) => s.json({ service: 'domain', status: 'ok' }));
+
+// Public Feed: accessible to guests and authenticated riders.
+app.get(
+    '/posts/public',
+    optionalAuth,
+    asyncRoute(async (q, s) => {
+        const requestedLimit = Number.parseInt(q.query.limit, 10);
+        const limit = Number.isNaN(requestedLimit)
+            ? 20
+            : Math.min(Math.max(requestedLimit, 1), 50);
+
+        let cursorDate = null;
+        let cursorId = null;
+
+        if (q.query.cursor) {
+            try {
+                const cursor = JSON.parse(
+                    Buffer.from(q.query.cursor, 'base64url').toString('utf8')
+                );
+
+                if (
+                    !cursor.createdAt ||
+                    Number.isNaN(Date.parse(cursor.createdAt)) ||
+                    !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(cursor.id || '')
+                ) {
+                    throw new Error('Invalid cursor');
+                }
+
+                cursorDate = cursor.createdAt;
+                cursorId = cursor.id;
+            } catch {
+                return s.status(400).json({
+                    error: {
+                        code: 'INVALID_CURSOR',
+                        message: 'The Feed cursor is invalid'
+                    }
+                });
+            }
+        }
+
+        const userId = q.user ? q.user.sub : null;
+
+        const result = await db().query(
+            `
+            SELECT
+                p.id,
+                p.body,
+                p.media,
+                p.created_at,
+                u.display_name AS author_name,
+
+                (
+                    SELECT COUNT(*)::int
+                    FROM social.post_likes pl
+                    WHERE pl.post_id = p.id
+                ) AS like_count,
+
+                (
+                    SELECT COUNT(*)::int
+                    FROM social.post_comments pc
+                    WHERE pc.post_id = p.id
+                ) AS comment_count,
+
+                CASE
+                    WHEN $1::uuid IS NULL THEN FALSE
+                    ELSE EXISTS (
+                        SELECT 1
+                        FROM social.post_likes pl
+                        WHERE pl.post_id = p.id
+                          AND pl.user_id = $1
+                    )
+                END AS is_liked_by_me
+
+            FROM social.posts p
+            JOIN identity.users u ON u.id = p.user_id
+
+            WHERE p.visibility = 'public'
+              AND (
+                  $2::timestamptz IS NULL
+                  OR (p.created_at, p.id) < ($2::timestamptz, $3::uuid)
+              )
+
+            ORDER BY p.created_at DESC, p.id DESC
+            LIMIT $4
+            `,
+            [userId, cursorDate, cursorId, limit + 1]
+        );
+
+        const hasMore = result.rows.length > limit;
+        const posts = result.rows.slice(0, limit);
+
+        const lastPost = posts[posts.length - 1];
+
+        const nextCursor = hasMore && lastPost
+            ? Buffer.from(
+                JSON.stringify({
+                    createdAt: lastPost.created_at,
+                    id: lastPost.id
+                })
+            ).toString('base64url')
+            : null;
+
+        return s.json({
+            posts,
+            pagination: {
+                limit,
+                hasMore,
+                nextCursor
+            }
+        });
+    })
+);
+
 app.use(auth);
 
 function validateRideSettings(settings) {
@@ -24,7 +144,6 @@ function validateRideSettings(settings) {
 
     return null;
 }
-
 
 const RIDING_EXPERIENCE_LEVELS = [
     'beginner',
@@ -453,7 +572,12 @@ app.put('/profile/me/onboarding', asyncRoute(async (q, s) => {
 }));
 
 app.get('/vehicles', asyncRoute(async (q, s) => s.json((await db().query('SELECT * FROM garage.vehicles WHERE user_id=$1 ORDER BY created_at DESC', [q.user.sub])).rows)));
-app.post('/vehicles', asyncRoute(async (q, s) => { const b = q.body; if (!b.make || !b.model) return s.status(400).json({ error: { code: 'VALIDATION', message: 'make and model required' } }); const r = await db().query('INSERT INTO garage.vehicles(user_id,vehicle_type,make,model,year,registration_label,odometer_km,metadata) VALUES($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *', [q.user.sub, b.vehicleType || 'motorcycle', b.make, b.model, b.year || null, b.registrationLabel || null, b.odometerKm || null, b.metadata || {}]); s.status(201).json(r.rows[0]) }));
+app.post('/vehicles', asyncRoute(async (q, s) => {
+    const b = q.body;
+    if (!b.make || !b.model) return s.status(400).json({ error: { code: 'VALIDATION', message: 'make and model required' } });
+    const r = await db().query('INSERT INTO garage.vehicles(user_id,vehicle_type,make,model,year,registration_label,odometer_km,metadata) VALUES($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *', [q.user.sub, b.vehicleType || 'motorcycle', b.make, b.model, b.year || null, b.registrationLabel || null, b.odometerKm || null, b.metadata || {}]);
+    s.status(201).json(r.rows[0])
+}));
 
 app.post('/rides', asyncRoute(async (q, s) => {
     const b = q.body;
@@ -837,8 +961,6 @@ app.get('/rides/:id/participants', asyncRoute(async (q, s) => {
     });
 }));
 
-
-
 app.post('/rides/:id/join', asyncRoute(async (q, s) => {
     const client = await db().connect();
 
@@ -962,8 +1084,6 @@ app.post('/rides/:id/join', asyncRoute(async (q, s) => {
         client.release();
     }
 }));
-
-
 
 app.patch(
     '/rides/:id/participants/:userId/status',
@@ -1104,7 +1224,6 @@ app.patch(
     })
 );
 
-
 app.patch(
     '/rides/:id/participants/:userId/role',
     asyncRoute(async (q, s) => {
@@ -1205,7 +1324,6 @@ app.patch(
     })
 );
 
-
 app.delete(
     '/rides/:id/participants/:userId',
     asyncRoute(async (q, s) => {
@@ -1295,7 +1413,6 @@ app.delete(
         }
     })
 );
-
 
 // Cancel a published ride
 app.post('/rides/:id/cancel', asyncRoute(async (q, s) => {
@@ -1436,18 +1553,724 @@ app.get(
     })
 );
 
-app.post('/rides/:id/location', asyncRoute(async (q, s) => { const b = q.body; if (typeof b.lat !== 'number' || typeof b.lng !== 'number') return s.status(400).json({ error: { code: 'VALIDATION', message: 'lat and lng required' } }); const p = await db().query(`SELECT 1 FROM rides.ride_participants WHERE ride_id=$1 AND user_id=$2 AND status='accepted'`, [q.params.id, q.user.sub]); if (!p.rowCount) return s.sendStatus(403); await db().query('INSERT INTO rides.location_events(ride_id,user_id,location,accuracy_m,speed_mps,heading,recorded_at) VALUES($1,$2,ST_SetSRID(ST_MakePoint($3,$4),4326)::geography,$5,$6,$7,$8)', [q.params.id, q.user.sub, b.lng, b.lat, b.accuracyM || null, b.speedMps || null, b.heading || null, b.recordedAt || new Date()]); s.status(202).json({ accepted: true }) }));
-app.post('/safety/sos', asyncRoute(async (q, s) => { const b = q.body; const r = await db().query(`INSERT INTO safety.sos_events(ride_id,user_id,location,message,status) VALUES($1,$2,CASE WHEN $3::float IS NULL THEN NULL ELSE ST_SetSRID(ST_MakePoint($4,$3),4326)::geography END,$5,'created') RETURNING id,status,created_at`, [b.rideId || null, q.user.sub, b.lat ?? null, b.lng ?? null, b.message || null]); s.status(202).json({ event: r.rows[0], delivery: 'not_configured', warning: 'This records an SOS request; it does not contact emergency services.' }) }));
+app.post('/rides/:id/location', asyncRoute(async (q, s) => {
+    const b = q.body;
+    if (typeof b.lat !== 'number' || typeof b.lng !== 'number') return s.status(400).json({ error: { code: 'VALIDATION', message: 'lat and lng required' } });
+    const p = await db().query(`SELECT 1 FROM rides.ride_participants WHERE ride_id=$1 AND user_id=$2 AND status='accepted'`, [q.params.id, q.user.sub]); if (!p.rowCount) return s.sendStatus(403);
+    await db().query('INSERT INTO rides.location_events(ride_id,user_id,location,accuracy_m,speed_mps,heading,recorded_at) VALUES($1,$2,ST_SetSRID(ST_MakePoint($3,$4),4326)::geography,$5,$6,$7,$8)', [q.params.id, q.user.sub, b.lng, b.lat, b.accuracyM || null, b.speedMps || null, b.heading || null, b.recordedAt || new Date()]);
+    s.status(202).json({ accepted: true })
+}));
+
+app.post('/safety/sos', asyncRoute(async (q, s) => {
+    const b = q.body;
+    const r = await db().query(`INSERT INTO safety.sos_events(ride_id,user_id,location,message,status) VALUES($1,$2,CASE WHEN $3::float IS NULL THEN NULL ELSE ST_SetSRID(ST_MakePoint($4,$3),4326)::geography END,$5,'created') RETURNING id,status,created_at`, [b.rideId || null, q.user.sub, b.lat ?? null, b.lng ?? null, b.message || null]);
+    s.status(202).json({ event: r.rows[0], delivery: 'not_configured', warning: 'This records an SOS request; it does not contact emergency services.' })
+}));
+
 app.get('/journeys', asyncRoute(async (q, s) => s.json((await db().query('SELECT * FROM journeys.journeys WHERE user_id=$1 ORDER BY started_at DESC NULLS LAST', [q.user.sub])).rows)));
-app.post('/journeys', asyncRoute(async (q, s) => { const b = q.body; if (!b.title) return s.status(400).json({ error: { code: 'VALIDATION', message: 'title required' } }); const r = await db().query('INSERT INTO journeys.journeys(user_id,title,ride_id,started_at,ended_at,distance_km,duration_seconds,summary) VALUES($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *', [q.user.sub, b.title, b.rideId || null, b.startedAt || null, b.endedAt || null, b.distanceKm || null, b.durationSeconds || null, b.summary || {}]); s.status(201).json(r.rows[0]) }));
+
+app.post('/journeys', asyncRoute(async (q, s) => {
+    const b = q.body;
+    if (!b.title) return s.status(400).json({ error: { code: 'VALIDATION', message: 'title required' } });
+    const r = await db().query('INSERT INTO journeys.journeys(user_id,title,ride_id,started_at,ended_at,distance_km,duration_seconds,summary) VALUES($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *', [q.user.sub, b.title, b.rideId || null, b.startedAt || null, b.endedAt || null, b.distanceKm || null, b.durationSeconds || null, b.summary || {}]);
+    s.status(201).json(r.rows[0])
+}));
+
 app.get('/expenses', asyncRoute(async (q, s) => s.json((await db().query('SELECT * FROM finance.expenses WHERE created_by=$1 ORDER BY occurred_at DESC', [q.user.sub])).rows)));
-app.post('/expenses', asyncRoute(async (q, s) => { const b = q.body; if (!b.description || !Number.isInteger(b.amountMinor) || b.amountMinor < 0 || ! /^[A-Z]{3}$/.test(b.currency || '')) return s.status(400).json({ error: { code: 'VALIDATION', message: 'description, non-negative amountMinor and ISO currency required' } }); const c = await db().connect(); try { await c.query('BEGIN'); const r = await c.query('INSERT INTO finance.expenses(ride_id,created_by,description,amount_minor,currency,category) VALUES($1,$2,$3,$4,$5,$6) RETURNING *', [b.rideId || null, q.user.sub, b.description, b.amountMinor, b.currency, b.category || null]); const splits = b.splits || [{ userId: q.user.sub, amountMinor: b.amountMinor }]; if (splits.reduce((a, x) => a + x.amountMinor, 0) !== b.amountMinor) throw Object.assign(new Error('Splits must equal expense total'), { status: 400 }); for (const x of splits) await c.query('INSERT INTO finance.expense_splits(expense_id,user_id,amount_minor) VALUES($1,$2,$3)', [r.rows[0].id, x.userId, x.amountMinor]); await c.query('COMMIT'); s.status(201).json(r.rows[0]) } catch (e) { await c.query('ROLLBACK'); throw e } finally { c.release() } }));
-app.get('/posts', asyncRoute(async (q, s) => s.json((await db().query(`SELECT p.*,u.display_name FROM social.posts p JOIN identity.users u ON u.id=p.user_id WHERE p.visibility='public' ORDER BY p.created_at DESC LIMIT 100`)).rows)));
-app.post('/posts', asyncRoute(async (q, s) => { if (!q.body.body) return s.status(400).json({ error: { code: 'VALIDATION', message: 'body required' } }); const r = await db().query('INSERT INTO social.posts(user_id,body,media,visibility) VALUES($1,$2,$3,$4) RETURNING *', [q.user.sub, q.body.body, q.body.media || [], q.body.visibility || 'public']); s.status(201).json(r.rows[0]) }));
+
+app.post('/expenses', asyncRoute(async (q, s) => {
+    const b = q.body;
+    if (!b.description || !Number.isInteger(b.amountMinor) || b.amountMinor < 0 || ! /^[A-Z]{3}$/.test(b.currency || '')) return s.status(400).json({ error: { code: 'VALIDATION', message: 'description, non-negative amountMinor and ISO currency required' } });
+    const c = await db().connect();
+    try {
+        await c.query('BEGIN');
+        const r = await c.query('INSERT INTO finance.expenses(ride_id,created_by,description,amount_minor,currency,category) VALUES($1,$2,$3,$4,$5,$6) RETURNING *', [b.rideId || null, q.user.sub, b.description, b.amountMinor, b.currency, b.category || null]);
+        const splits = b.splits || [{ userId: q.user.sub, amountMinor: b.amountMinor }];
+        if (splits.reduce((a, x) => a + x.amountMinor, 0) !== b.amountMinor) throw Object.assign(new Error('Splits must equal expense total'), { status: 400 });
+        for (const x of splits) await c.query('INSERT INTO finance.expense_splits(expense_id,user_id,amount_minor) VALUES($1,$2,$3)', [r.rows[0].id, x.userId, x.amountMinor]);
+        await c.query('COMMIT');
+        s.status(201).json(r.rows[0])
+    } catch (e) {
+        await c.query('ROLLBACK');
+        throw e
+    } finally {
+        c.release()
+    }
+}));
+
+const isValidUuid = (value) =>
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value);
+
+// Like a post.
+app.post(
+    '/posts/:id/like',
+    asyncRoute(async (q, s) => {
+        const postId = q.params.id;
+        const userId = q.user.sub;
+
+        if (!isValidUuid(postId)) {
+            return s.status(400).json({
+                error: {
+                    code: 'INVALID_POST_ID',
+                    message: 'Invalid post ID'
+                }
+            });
+        }
+
+        const result = await db().query(
+            `
+            WITH accessible_post AS (
+                SELECT id
+                FROM social.posts
+                WHERE id = $1
+                  AND (visibility = 'public' OR user_id = $2)
+            ),
+            inserted AS (
+                INSERT INTO social.post_likes (post_id, user_id)
+                SELECT id, $2
+                FROM accessible_post
+                ON CONFLICT (post_id, user_id) DO NOTHING
+                RETURNING id
+            )
+            SELECT
+                EXISTS(SELECT 1 FROM accessible_post) AS can_access,
+                (
+                    EXISTS(
+                        SELECT 1
+                        FROM social.post_likes
+                        WHERE post_id = $1 AND user_id = $2
+                    )
+                    OR EXISTS(SELECT 1 FROM inserted)
+                ) AS is_liked
+            `,
+            [postId, userId]
+        );
+
+        if (!result.rows[0].can_access) {
+            return s.status(404).json({
+                error: {
+                    code: 'POST_NOT_FOUND',
+                    message: 'Post not found'
+                }
+            });
+        }
+
+        return s.json({
+            postId,
+            isLiked: result.rows[0].is_liked
+        });
+    })
+);
+
+// Unlike a post.
+app.delete(
+    '/posts/:id/like',
+    asyncRoute(async (q, s) => {
+        const postId = q.params.id;
+        const userId = q.user.sub;
+
+        if (!isValidUuid(postId)) {
+            return s.status(400).json({
+                error: {
+                    code: 'INVALID_POST_ID',
+                    message: 'Invalid post ID'
+                }
+            });
+        }
+
+        const accessible = await db().query(
+            `
+            SELECT id
+            FROM social.posts
+            WHERE id = $1
+              AND (visibility = 'public' OR user_id = $2)
+            `,
+            [postId, userId]
+        );
+
+        if (!accessible.rowCount) {
+            return s.status(404).json({
+                error: {
+                    code: 'POST_NOT_FOUND',
+                    message: 'Post not found'
+                }
+            });
+        }
+
+        await db().query(
+            'DELETE FROM social.post_likes WHERE post_id = $1 AND user_id = $2',
+            [postId, userId]
+        );
+
+        return s.json({
+            postId,
+            isLiked: false
+        });
+    })
+);
+
+// Fetch comments for a post.
+app.get(
+    '/posts/:id/comments',
+    asyncRoute(async (q, s) => {
+        const postId = q.params.id;
+
+        if (!isValidUuid(postId)) {
+            return s.status(400).json({
+                error: {
+                    code: 'INVALID_POST_ID',
+                    message: 'Invalid post ID'
+                }
+            });
+        }
+
+        const requestedLimit = Number.parseInt(q.query.limit, 10);
+        const limit = Number.isNaN(requestedLimit)
+            ? 20
+            : Math.min(Math.max(requestedLimit, 1), 50);
+
+        let cursorDate = null;
+        let cursorId = null;
+
+        if (q.query.cursor) {
+            try {
+                const cursor = JSON.parse(
+                    Buffer.from(q.query.cursor, 'base64url').toString('utf8')
+                );
+
+                if (
+                    !cursor.createdAt ||
+                    Number.isNaN(Date.parse(cursor.createdAt)) ||
+                    !isValidUuid(cursor.id)
+                ) {
+                    throw new Error('Invalid cursor');
+                }
+
+                cursorDate = cursor.createdAt;
+                cursorId = cursor.id;
+            } catch {
+                return s.status(400).json({
+                    error: {
+                        code: 'INVALID_CURSOR',
+                        message: 'The comments cursor is invalid'
+                    }
+                });
+            }
+        }
+
+        const post = await db().query(
+            `
+            SELECT id
+            FROM social.posts
+            WHERE id = $1
+              AND (visibility = 'public' OR user_id = $2)
+            `,
+            [postId, q.user.sub]
+        );
+
+        if (!post.rowCount) {
+            return s.status(404).json({
+                error: {
+                    code: 'POST_NOT_FOUND',
+                    message: 'Post not found'
+                }
+            });
+        }
+
+        const result = await db().query(
+            `
+            SELECT
+                c.id,
+                c.post_id,
+                c.user_id,
+                c.parent_comment_id,
+                c.body,
+                c.created_at,
+                c.updated_at,
+                u.display_name AS author_name
+            FROM social.post_comments c
+            JOIN identity.users u ON u.id = c.user_id
+            WHERE c.post_id = $1
+              AND (
+                  $2::timestamptz IS NULL
+                  OR (c.created_at, c.id) > ($2::timestamptz, $3::uuid)
+              )
+            ORDER BY c.created_at ASC, c.id ASC
+            LIMIT $4
+            `,
+            [postId, cursorDate, cursorId, limit + 1]
+        );
+
+        const hasMore = result.rows.length > limit;
+        const comments = result.rows.slice(0, limit);
+        const lastComment = comments[comments.length - 1];
+
+        const nextCursor = hasMore && lastComment
+            ? Buffer.from(
+                JSON.stringify({
+                    createdAt: lastComment.created_at,
+                    id: lastComment.id
+                })
+            ).toString('base64url')
+            : null;
+
+        return s.json({
+            comments,
+            pagination: {
+                limit,
+                hasMore,
+                nextCursor
+            }
+        });
+    })
+);
+
+// Create a comment or reply.
+app.post(
+    '/posts/:id/comments',
+    asyncRoute(async (q, s) => {
+        const postId = q.params.id;
+        const { body, parentCommentId } = q.body;
+
+        if (!isValidUuid(postId)) {
+            return s.status(400).json({
+                error: {
+                    code: 'INVALID_POST_ID',
+                    message: 'Invalid post ID'
+                }
+            });
+        }
+
+        if (
+            typeof body !== 'string' ||
+            !body.trim() ||
+            body.trim().length > 2000
+        ) {
+            return s.status(400).json({
+                error: {
+                    code: 'INVALID_COMMENT',
+                    message: 'Comment must contain between 1 and 2000 characters'
+                }
+            });
+        }
+
+        if (
+            parentCommentId !== undefined &&
+            parentCommentId !== null &&
+            !isValidUuid(parentCommentId)
+        ) {
+            return s.status(400).json({
+                error: {
+                    code: 'INVALID_PARENT_COMMENT',
+                    message: 'Invalid parent comment ID'
+                }
+            });
+        }
+
+        const post = await db().query(
+            `
+            SELECT id
+            FROM social.posts
+            WHERE id = $1
+              AND (visibility = 'public' OR user_id = $2)
+            `,
+            [postId, q.user.sub]
+        );
+
+        if (!post.rowCount) {
+            return s.status(404).json({
+                error: {
+                    code: 'POST_NOT_FOUND',
+                    message: 'Post not found'
+                }
+            });
+        }
+
+        if (parentCommentId) {
+            const parent = await db().query(
+                `
+                SELECT id
+                FROM social.post_comments
+                WHERE id = $1
+                  AND post_id = $2
+                `,
+                [parentCommentId, postId]
+            );
+
+            if (!parent.rowCount) {
+                return s.status(400).json({
+                    error: {
+                        code: 'INVALID_PARENT_COMMENT',
+                        message: 'Parent comment does not belong to this post'
+                    }
+                });
+            }
+        }
+
+        const result = await db().query(
+            `
+            WITH inserted AS (
+                INSERT INTO social.post_comments (
+                    post_id,
+                    user_id,
+                    parent_comment_id,
+                    body
+                )
+                VALUES ($1, $2, $3, $4)
+                RETURNING *
+            )
+            SELECT
+                inserted.*,
+                u.display_name AS author_name
+            FROM inserted
+            JOIN identity.users u ON u.id = inserted.user_id
+            `,
+            [
+                postId,
+                q.user.sub,
+                parentCommentId || null,
+                body.trim()
+            ]
+        );
+
+        return s.status(201).json(result.rows[0]);
+    })
+);
+
+
+app.get(
+    '/posts',
+    asyncRoute(async (q, s) => {
+        const requestedLimit = Number.parseInt(q.query.limit, 10);
+        const limit = Number.isNaN(requestedLimit)
+            ? 20
+            : Math.min(Math.max(requestedLimit, 1), 50);
+
+        let cursorDate = null;
+        let cursorId = null;
+
+        if (q.query.cursor) {
+            try {
+                const cursor = JSON.parse(
+                    Buffer.from(q.query.cursor, 'base64url').toString('utf8')
+                );
+
+                if (
+                    !cursor.createdAt ||
+                    Number.isNaN(Date.parse(cursor.createdAt)) ||
+                    !isValidUuid(cursor.id)
+                ) {
+                    throw new Error('Invalid cursor');
+                }
+
+                cursorDate = cursor.createdAt;
+                cursorId = cursor.id;
+            } catch {
+                return s.status(400).json({
+                    error: {
+                        code: 'INVALID_CURSOR',
+                        message: 'The Feed cursor is invalid'
+                    }
+                });
+            }
+        }
+
+        const result = await db().query(
+            `
+            SELECT
+                p.id,
+                p.user_id AS author_id,
+                p.body,
+                p.media,
+                p.visibility,
+                p.created_at,
+                u.display_name AS author_name,
+
+                (
+                    SELECT COUNT(*)::int
+                    FROM social.post_likes pl
+                    WHERE pl.post_id = p.id
+                ) AS like_count,
+
+                (
+                    SELECT COUNT(*)::int
+                    FROM social.post_comments pc
+                    WHERE pc.post_id = p.id
+                ) AS comment_count,
+
+                EXISTS (
+                    SELECT 1
+                    FROM social.post_likes pl
+                    WHERE pl.post_id = p.id
+                      AND pl.user_id = $1
+                ) AS is_liked_by_me
+
+            FROM social.posts p
+            JOIN identity.users u ON u.id = p.user_id
+
+            WHERE (
+                p.visibility = 'public'
+                OR p.user_id = $1
+            )
+            AND (
+                $2::timestamptz IS NULL
+                OR (p.created_at, p.id) < ($2::timestamptz, $3::uuid)
+            )
+
+            ORDER BY p.created_at DESC, p.id DESC
+            LIMIT $4
+            `,
+            [q.user.sub, cursorDate, cursorId, limit + 1]
+        );
+
+        const hasMore = result.rows.length > limit;
+        const posts = result.rows.slice(0, limit);
+        const lastPost = posts[posts.length - 1];
+
+        const nextCursor = hasMore && lastPost
+            ? Buffer.from(
+                JSON.stringify({
+                    createdAt: lastPost.created_at,
+                    id: lastPost.id
+                })
+            ).toString('base64url')
+            : null;
+
+        return s.json({
+            posts,
+            pagination: {
+                limit,
+                hasMore,
+                nextCursor
+            }
+        });
+    })
+);
+
+
+
+app.post(
+    '/posts',
+    asyncRoute(async (q, s) => {
+        const body = typeof q.body.body === 'string'
+            ? q.body.body.trim()
+            : '';
+
+        const visibility = q.body.visibility ?? 'public';
+        const media = q.body.media ?? [];
+
+        // Validate post text
+        if (!body) {
+            return s.status(400).json({
+                error: {
+                    code: 'VALIDATION',
+                    message: 'Post body is required'
+                }
+            });
+        }
+
+        if (body.length > 2000) {
+            return s.status(400).json({
+                error: {
+                    code: 'VALIDATION',
+                    message: 'Post body cannot exceed 2000 characters'
+                }
+            });
+        }
+
+        // Validate visibility
+        if (!['public', 'private'].includes(visibility)) {
+            return s.status(400).json({
+                error: {
+                    code: 'VALIDATION',
+                    message: 'Visibility must be public or private'
+                }
+            });
+        }
+
+        // Validate media collection
+        if (!Array.isArray(media) || media.length > 10) {
+            return s.status(400).json({
+                error: {
+                    code: 'VALIDATION',
+                    message: 'Media must be an array containing at most 10 items'
+                }
+            });
+        }
+
+        const allowedMimeTypes = {
+            image: [
+                'image/jpeg',
+                'image/png',
+                'image/webp',
+                'image/gif'
+            ],
+            video: [
+                'video/mp4',
+                'video/quicktime',
+                'video/webm'
+            ]
+        };
+
+        const userStoragePrefix = `posts/${q.user.sub}/`;
+
+        for (const item of media) {
+            if (
+                !item ||
+                typeof item !== 'object' ||
+                Array.isArray(item)
+            ) {
+                return s.status(400).json({
+                    error: {
+                        code: 'VALIDATION',
+                        message: 'Each media item must be an object'
+                    }
+                });
+            }
+
+            if (!['image', 'video'].includes(item.type)) {
+                return s.status(400).json({
+                    error: {
+                        code: 'VALIDATION',
+                        message: 'Media type must be image or video'
+                    }
+                });
+            }
+
+            if (
+                typeof item.storagePath !== 'string' ||
+                !item.storagePath.startsWith(userStoragePrefix) ||
+                item.storagePath.includes('..') ||
+                item.storagePath.includes('\\')
+            ) {
+                return s.status(400).json({
+                    error: {
+                        code: 'VALIDATION',
+                        message: 'Invalid media storage path'
+                    }
+                });
+            }
+
+            if (
+                typeof item.mimeType !== 'string' ||
+                !allowedMimeTypes[item.type].includes(item.mimeType)
+            ) {
+                return s.status(400).json({
+                    error: {
+                        code: 'VALIDATION',
+                        message: 'Unsupported media MIME type'
+                    }
+                });
+            }
+
+            if (
+                item.thumbnailPath !== undefined &&
+                item.thumbnailPath !== null &&
+                (
+                    typeof item.thumbnailPath !== 'string' ||
+                    !item.thumbnailPath.startsWith(userStoragePrefix) ||
+                    item.thumbnailPath.includes('..') ||
+                    item.thumbnailPath.includes('\\')
+                )
+            ) {
+                return s.status(400).json({
+                    error: {
+                        code: 'VALIDATION',
+                        message: 'Invalid media thumbnail path'
+                    }
+                });
+            }
+
+            for (const dimension of ['width', 'height']) {
+                if (
+                    item[dimension] !== undefined &&
+                    (
+                        !Number.isInteger(item[dimension]) ||
+                        item[dimension] <= 0
+                    )
+                ) {
+                    return s.status(400).json({
+                        error: {
+                            code: 'VALIDATION',
+                            message: `Media ${dimension} must be a positive integer`
+                        }
+                    });
+                }
+            }
+
+            if (
+                item.durationSeconds !== undefined &&
+                (
+                    item.type !== 'video' ||
+                    typeof item.durationSeconds !== 'number' ||
+                    !Number.isFinite(item.durationSeconds) ||
+                    item.durationSeconds <= 0
+                )
+            ) {
+                return s.status(400).json({
+                    error: {
+                        code: 'VALIDATION',
+                        message: 'Invalid video duration'
+                    }
+                });
+            }
+        }
+
+        const result = await db().query(
+            `
+            WITH inserted AS (
+                INSERT INTO social.posts (
+                    user_id,
+                    body,
+                    media,
+                    visibility
+                )
+                VALUES ($1, $2, $3::jsonb, $4)
+                RETURNING *
+            )
+            SELECT
+                p.id,
+                p.user_id,
+                p.body,
+                p.media,
+                p.visibility,
+                p.created_at,
+                u.display_name AS author_name,
+                0::int AS like_count,
+                0::int AS comment_count,
+                FALSE AS is_liked_by_me
+            FROM inserted p
+            JOIN identity.users u ON u.id = p.user_id
+            `,
+            [
+                q.user.sub,
+                body,
+                JSON.stringify(media),
+                visibility
+            ]
+        );
+
+        return s.status(201).json(result.rows[0]);
+    })
+);
+
+
 app.get('/clubs', asyncRoute(async (q, s) => s.json((await db().query(`SELECT * FROM social.clubs WHERE visibility='public' ORDER BY created_at DESC`)).rows)));
-app.post('/clubs', asyncRoute(async (q, s) => { if (!q.body.name) return s.status(400).json({ error: { code: 'VALIDATION', message: 'name required' } }); const r = await db().query('INSERT INTO social.clubs(owner_id,name,description,visibility) VALUES($1,$2,$3,$4) RETURNING *', [q.user.sub, q.body.name, q.body.description || null, q.body.visibility || 'public']); s.status(201).json(r.rows[0]) }));
+
+app.post('/clubs', asyncRoute(async (q, s) => {
+    if (!q.body.name) return s.status(400).json({ error: { code: 'VALIDATION', message: 'name required' } });
+    const r = await db().query('INSERT INTO social.clubs(owner_id,name,description,visibility) VALUES($1,$2,$3,$4) RETURNING *', [q.user.sub, q.body.name, q.body.description || null, q.body.visibility || 'public']);
+    s.status(201).json(r.rows[0])
+}));
+
 app.get('/notifications', asyncRoute(async (q, s) => s.json((await db().query('SELECT * FROM messaging.notifications WHERE user_id=$1 ORDER BY created_at DESC LIMIT 100', [q.user.sub])).rows)));
-app.patch('/notifications/:id/read', asyncRoute(async (q, s) => { const r = await db().query('UPDATE messaging.notifications SET read_at=now() WHERE id=$1 AND user_id=$2 RETURNING *', [q.params.id, q.user.sub]); if (!r.rowCount) return s.sendStatus(404); s.json(r.rows[0]) }));
+
+app.patch('/notifications/:id/read', asyncRoute(async (q, s) => {
+    const r = await db().query('UPDATE messaging.notifications SET read_at=now() WHERE id=$1 AND user_id=$2 RETURNING *', [q.params.id, q.user.sub]);
+    if (!r.rowCount) return s.sendStatus(404);
+    s.json(r.rows[0])
+}));
+
 app.get(
     '/admin/overview',
     requireRole('admin'),
