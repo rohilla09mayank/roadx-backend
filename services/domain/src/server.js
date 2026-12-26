@@ -25,12 +25,433 @@ function validateRideSettings(settings) {
     return null;
 }
 
+
+const RIDING_EXPERIENCE_LEVELS = [
+    'beginner',
+    'intermediate',
+    'experienced',
+    'expert'
+];
+
+const RIDING_STYLES = [
+    'solo',
+    'group',
+    'touring',
+    'weekend',
+    'adventure',
+    'off_road',
+    'city'
+];
+
+function isValidPreferences(value) {
+    return (
+        value !== null &&
+        typeof value === 'object' &&
+        !Array.isArray(value)
+    );
+}
+
+function validateProfileUpdate(body) {
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        return 'Request body must be a valid object';
+    }
+
+    if (
+        Object.hasOwn(body, 'displayName') &&
+        (typeof body.displayName !== 'string' || !body.displayName.trim())
+    ) {
+        return 'Display name must be a non-empty string';
+    }
+
+    if (
+        Object.hasOwn(body, 'bio') &&
+        body.bio !== null &&
+        typeof body.bio !== 'string'
+    ) {
+        return 'Bio must be a string or null';
+    }
+
+    if (
+        Object.hasOwn(body, 'homeCity') &&
+        body.homeCity !== null &&
+        (typeof body.homeCity !== 'string' || !body.homeCity.trim())
+    ) {
+        return 'Home city must be a non-empty string or null';
+    }
+
+    if (
+        Object.hasOwn(body, 'ridingExperience') &&
+        body.ridingExperience !== null &&
+        !RIDING_EXPERIENCE_LEVELS.includes(body.ridingExperience)
+    ) {
+        return 'Invalid riding experience level';
+    }
+
+    if (Object.hasOwn(body, 'ridingStyle')) {
+        if (
+            !Array.isArray(body.ridingStyle) ||
+            body.ridingStyle.some(
+                style => !RIDING_STYLES.includes(style)
+            ) ||
+            new Set(body.ridingStyle).size !== body.ridingStyle.length
+        ) {
+            return 'Riding styles must be a valid array of unique styles';
+        }
+    }
+
+    if (
+        Object.hasOwn(body, 'preferences') &&
+        !isValidPreferences(body.preferences)
+    ) {
+        return 'Preferences must be a valid object';
+    }
+
+    if (
+        Object.hasOwn(body, 'avatarUrl') &&
+        body.avatarUrl !== null &&
+        typeof body.avatarUrl !== 'string'
+    ) {
+        return 'Avatar URL must be a string or null';
+    }
+
+    return null;
+}
+
+// GET: Fetch current rider profile and onboarding status.
 app.get('/profile/me', asyncRoute(async (q, s) => {
-    const r = await db().query('SELECT u.id,u.email,u.display_name,u.avatar_url,p.bio,p.home_city,p.riding_experience,p.riding_style,p.preferences FROM identity.users u LEFT JOIN profiles.rider_profiles p ON p.user_id=u.id WHERE u.id=$1', [q.user.sub]); s.json(r.rows[0] || {})
+    const result = await db().query(
+        `SELECT
+            u.id,
+            u.email,
+            u.display_name AS "displayName",
+            u.avatar_url AS "avatarUrl",
+            p.bio,
+            p.home_city AS "homeCity",
+            p.riding_experience AS "ridingExperience",
+            p.riding_style AS "ridingStyle",
+            p.preferences,
+            COALESCE(p.onboarding_completed, FALSE) AS "onboardingCompleted",
+            p.onboarding_completed_at AS "onboardingCompletedAt"
+        FROM identity.users u
+        LEFT JOIN profiles.rider_profiles p
+            ON p.user_id = u.id
+        WHERE u.id = $1`,
+        [q.user.sub]
+    );
+
+    if (!result.rows.length) {
+        return s.status(404).json({
+            error: {
+                code: 'USER_NOT_FOUND',
+                message: 'User profile not found'
+            }
+        });
+    }
+
+    return s.json(result.rows[0]);
 }));
+
+// PUT: Update only the fields supplied by the client.
 app.put('/profile/me', asyncRoute(async (q, s) => {
-    const { displayName, bio, homeCity, ridingExperience, ridingStyle, preferences } = q.body; if (displayName) await db().query('UPDATE identity.users SET display_name=$1,updated_at=now() WHERE id=$2', [displayName, q.user.sub]); const r = await db().query(`INSERT INTO profiles.rider_profiles(user_id,bio,home_city,riding_experience,riding_style,preferences) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(user_id) DO UPDATE SET bio=EXCLUDED.bio,home_city=EXCLUDED.home_city,riding_experience=EXCLUDED.riding_experience,riding_style=EXCLUDED.riding_style,preferences=EXCLUDED.preferences,updated_at=now() RETURNING *`, [q.user.sub, bio || null, homeCity || null, ridingExperience || null, ridingStyle || [], preferences || {}]); s.json(r.rows[0])
+    const body = q.body;
+    const validationError = validateProfileUpdate(body);
+
+    if (validationError) {
+        return s.status(400).json({
+            error: {
+                code: 'VALIDATION',
+                message: validationError
+            }
+        });
+    }
+
+    const client = await db().connect();
+
+    try {
+        await client.query('BEGIN');
+
+        // Update identity fields only when supplied.
+        if (
+            Object.hasOwn(body, 'displayName') ||
+            Object.hasOwn(body, 'avatarUrl')
+        ) {
+            const values = [q.user.sub];
+            const updates = [];
+
+            if (Object.hasOwn(body, 'displayName')) {
+                values.push(body.displayName.trim());
+                updates.push(`display_name = $${values.length}`);
+            }
+
+            if (Object.hasOwn(body, 'avatarUrl')) {
+                values.push(body.avatarUrl);
+                updates.push(`avatar_url = $${values.length}`);
+            }
+
+            updates.push('updated_at = now()');
+
+            await client.query(
+                `UPDATE identity.users
+                 SET ${updates.join(', ')}
+                 WHERE id = $1`,
+                values
+            );
+        }
+
+        // Update only profile fields supplied by the client.
+        const profileFields = {
+            bio: 'bio',
+            homeCity: 'home_city',
+            ridingExperience: 'riding_experience',
+            ridingStyle: 'riding_style',
+            preferences: 'preferences'
+        };
+
+        const columns = [];
+        const values = [q.user.sub];
+
+        for (const [key, column] of Object.entries(profileFields)) {
+            if (!Object.hasOwn(body, key)) continue;
+
+            let value = body[key];
+
+            if (key === 'homeCity' && value !== null) {
+                value = value.trim();
+            }
+
+            if (key === 'bio' && value !== null) {
+                value = value.trim();
+            }
+
+            if (key === 'preferences') {
+                value = JSON.stringify(value);
+            }
+
+            values.push(value);
+            columns.push(`${column} = $${values.length}`);
+        }
+
+        if (columns.length) {
+            const insertColumns = [
+                'user_id',
+                ...columns.map(item => item.split(' = ')[0])
+            ];
+
+            const insertValues = [
+                '$1',
+                ...values.slice(1).map((_, index) => `$${index + 2}`)
+            ];
+
+            const updateColumns = [
+                ...columns,
+                'updated_at = now()'
+            ];
+
+            await client.query(
+                `INSERT INTO profiles.rider_profiles
+                    (${insertColumns.join(', ')})
+                 VALUES (${insertValues.join(', ')})
+                 ON CONFLICT (user_id)
+                 DO UPDATE SET ${updateColumns.join(', ')}`,
+                values
+            );
+        }
+
+        await client.query('COMMIT');
+
+        const result = await client.query(
+            `SELECT
+                u.id,
+                u.email,
+                u.display_name AS "displayName",
+                u.avatar_url AS "avatarUrl",
+                p.bio,
+                p.home_city AS "homeCity",
+                p.riding_experience AS "ridingExperience",
+                p.riding_style AS "ridingStyle",
+                p.preferences,
+                COALESCE(p.onboarding_completed, FALSE) AS "onboardingCompleted",
+                p.onboarding_completed_at AS "onboardingCompletedAt"
+             FROM identity.users u
+             LEFT JOIN profiles.rider_profiles p
+                ON p.user_id = u.id
+             WHERE u.id = $1`,
+            [q.user.sub]
+        );
+
+        return s.json(result.rows[0]);
+
+    } catch (error) {
+        await client.query('ROLLBACK');
+        throw error;
+    } finally {
+        client.release();
+    }
 }));
+
+// PUT: Validate and complete rider onboarding atomically.
+app.put('/profile/me/onboarding', asyncRoute(async (q, s) => {
+    const body = q.body;
+
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        return s.status(400).json({
+            error: {
+                code: 'VALIDATION',
+                message: 'Request body must be a valid object'
+            }
+        });
+    }
+
+    const { displayName, homeCity, ridingExperience, ridingStyle } = body;
+
+    if (
+        typeof displayName !== 'string' ||
+        !displayName.trim() ||
+        displayName.trim().length > 80
+    ) {
+        return s.status(400).json({
+            error: {
+                code: 'VALIDATION',
+                message: 'Display name is required and must be 80 characters or fewer'
+            }
+        });
+    }
+
+    if (
+        typeof homeCity !== 'string' ||
+        !homeCity.trim() ||
+        homeCity.trim().length > 100
+    ) {
+        return s.status(400).json({
+            error: {
+                code: 'VALIDATION',
+                message: 'A valid home city is required'
+            }
+        });
+    }
+
+    if (!RIDING_EXPERIENCE_LEVELS.includes(ridingExperience)) {
+        return s.status(400).json({
+            error: {
+                code: 'VALIDATION',
+                message: 'Select a valid riding experience level'
+            }
+        });
+    }
+
+    if (
+        !Array.isArray(ridingStyle) ||
+        ridingStyle.length === 0 ||
+        ridingStyle.some(style => !RIDING_STYLES.includes(style)) ||
+        new Set(ridingStyle).size !== ridingStyle.length
+    ) {
+        return s.status(400).json({
+            error: {
+                code: 'VALIDATION',
+                message: 'Select at least one valid riding style'
+            }
+        });
+    }
+
+    if (
+        body.bio !== undefined &&
+        body.bio !== null &&
+        typeof body.bio !== 'string'
+    ) {
+        return s.status(400).json({
+            error: {
+                code: 'VALIDATION',
+                message: 'Bio must be a string or null'
+            }
+        });
+    }
+
+    const client = await db().connect();
+
+    try {
+        await client.query('BEGIN');
+
+        const userResult = await client.query(
+            `UPDATE identity.users
+             SET display_name = $1,
+                 updated_at = now()
+             WHERE id = $2
+             RETURNING id`,
+            [displayName.trim(), q.user.sub]
+        );
+
+        if (!userResult.rows.length) {
+            await client.query('ROLLBACK');
+
+            return s.status(404).json({
+                error: {
+                    code: 'USER_NOT_FOUND',
+                    message: 'User not found'
+                }
+            });
+        }
+
+        await client.query(
+            `INSERT INTO profiles.rider_profiles (
+                user_id,
+                bio,
+                home_city,
+                riding_experience,
+                riding_style,
+                onboarding_completed,
+                onboarding_completed_at
+            )
+            VALUES ($1, $2, $3, $4, $5, TRUE, now())
+            ON CONFLICT (user_id)
+            DO UPDATE SET
+                bio = EXCLUDED.bio,
+                home_city = EXCLUDED.home_city,
+                riding_experience = EXCLUDED.riding_experience,
+                riding_style = EXCLUDED.riding_style,
+                onboarding_completed = TRUE,
+                onboarding_completed_at = now(),
+                updated_at = now()`,
+            [
+                q.user.sub,
+                body.bio?.trim() || null,
+                homeCity.trim(),
+                ridingExperience,
+                ridingStyle
+            ]
+        );
+
+        await client.query('COMMIT');
+
+        const result = await client.query(
+            `SELECT
+                u.id,
+                u.email,
+                u.display_name AS "displayName",
+                u.avatar_url AS "avatarUrl",
+                p.bio,
+                p.home_city AS "homeCity",
+                p.riding_experience AS "ridingExperience",
+                p.riding_style AS "ridingStyle",
+                p.preferences,
+                p.onboarding_completed AS "onboardingCompleted",
+                p.onboarding_completed_at AS "onboardingCompletedAt"
+             FROM identity.users u
+             JOIN profiles.rider_profiles p
+                ON p.user_id = u.id
+             WHERE u.id = $1`,
+            [q.user.sub]
+        );
+
+        return s.json(result.rows[0]);
+
+    } catch (error) {
+        await client.query('ROLLBACK');
+        throw error;
+    } finally {
+        client.release();
+    }
+}));
+
 app.get('/vehicles', asyncRoute(async (q, s) => s.json((await db().query('SELECT * FROM garage.vehicles WHERE user_id=$1 ORDER BY created_at DESC', [q.user.sub])).rows)));
 app.post('/vehicles', asyncRoute(async (q, s) => { const b = q.body; if (!b.make || !b.model) return s.status(400).json({ error: { code: 'VALIDATION', message: 'make and model required' } }); const r = await db().query('INSERT INTO garage.vehicles(user_id,vehicle_type,make,model,year,registration_label,odometer_km,metadata) VALUES($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *', [q.user.sub, b.vehicleType || 'motorcycle', b.make, b.model, b.year || null, b.registrationLabel || null, b.odometerKm || null, b.metadata || {}]); s.status(201).json(r.rows[0]) }));
 
@@ -417,6 +838,7 @@ app.get('/rides/:id/participants', asyncRoute(async (q, s) => {
 }));
 
 
+
 app.post('/rides/:id/join', asyncRoute(async (q, s) => {
     const client = await db().connect();
 
@@ -475,49 +897,48 @@ app.post('/rides/:id/join', asyncRoute(async (q, s) => {
             });
         }
 
-        // 4. Determine participation status
-        const participantStatus =
-            ride.visibility === 'public' ? 'accepted' : 'requested';
+        // 4. Validate maximum participant configuration
+        const settings = ride.settings || {};
+        const maxParticipants = settings.maxParticipants;
 
-        // 5. Validate and check capacity for automatically accepted joins
-        if (participantStatus === 'accepted') {
-            const settings = ride.settings || {};
-            const maxParticipants = settings.maxParticipants;
+        if (
+            maxParticipants !== undefined &&
+            maxParticipants !== null &&
+            (!Number.isInteger(maxParticipants) || maxParticipants < 1)
+        ) {
+            throw new Error('Invalid maxParticipants configuration for ride');
+        }
 
-            if (
-                maxParticipants !== undefined &&
-                maxParticipants !== null &&
-                (!Number.isInteger(maxParticipants) || maxParticipants < 1)
-            ) {
-                throw new Error('Invalid maxParticipants configuration for ride');
-            }
+        // 5. Check capacity for BOTH public and private rides
+        if (maxParticipants !== undefined && maxParticipants !== null) {
+            const countResult = await client.query(`
+                SELECT COUNT(*)::int AS count
+                FROM rides.ride_participants
+                WHERE ride_id = $1
+                  AND status = 'accepted'
+            `, [ride.id]);
 
-            if (maxParticipants !== undefined && maxParticipants !== null) {
-                const countResult = await client.query(`
-                    SELECT COUNT(*)::int AS count
-                    FROM rides.ride_participants
-                    WHERE ride_id = $1
-                      AND status = 'accepted'
-                `, [ride.id]);
+            const acceptedCount = countResult.rows[0].count;
 
-                const acceptedCount = countResult.rows[0].count;
+            if (acceptedCount >= maxParticipants) {
+                await client.query('ROLLBACK');
 
-                if (acceptedCount >= maxParticipants) {
-                    await client.query('ROLLBACK');
-
-                    return s.status(409).json({
-                        error: {
-                            code: 'RIDE_FULL',
-                            message: 'This ride has reached its maximum participant capacity',
-                            maxParticipants,
-                            acceptedParticipants: acceptedCount
-                        }
-                    });
-                }
+                return s.status(409).json({
+                    error: {
+                        code: 'RIDE_FULL',
+                        message: 'This ride has reached its maximum participant capacity',
+                        maxParticipants,
+                        acceptedParticipants: acceptedCount
+                    }
+                });
             }
         }
 
-        // 6. Create participation record
+        // 6. Determine participation status
+        const participantStatus =
+            ride.visibility === 'public' ? 'accepted' : 'requested';
+
+        // 7. Create participation record
         const result = await client.query(`
             INSERT INTO rides.ride_participants
                 (ride_id, user_id, role, status)
