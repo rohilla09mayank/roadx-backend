@@ -121,7 +121,360 @@ app.get(
     })
 );
 
+
+// Public Stories: accessible to guests and authenticated riders.
+app.get(
+    '/stories/public',
+    optionalAuth,
+    asyncRoute(async (q, s) => {
+        const userId = q.user ? q.user.sub : null;
+
+        const result = await db().query(
+            `
+            SELECT
+                st.id,
+                st.user_id,
+                st.media,
+                st.caption,
+                st.created_at,
+                st.expires_at,
+                u.display_name AS author_name,
+
+                (
+                    SELECT COUNT(*)::int
+                    FROM social.story_views sv
+                    WHERE sv.story_id = st.id
+                ) AS view_count,
+
+                CASE
+                    WHEN $1::uuid IS NULL THEN FALSE
+                    ELSE EXISTS (
+                        SELECT 1
+                        FROM social.story_views sv
+                        WHERE sv.story_id = st.id
+                          AND sv.viewer_id = $1
+                    )
+                END AS is_viewed_by_me
+
+            FROM social.stories st
+            JOIN identity.users u ON u.id = st.user_id
+
+            WHERE st.visibility = 'public'
+              AND st.expires_at > now()
+
+            ORDER BY st.created_at DESC, st.id DESC
+            LIMIT 100
+            `,
+            [userId]
+        );
+
+        return s.json({
+            stories: result.rows
+        });
+    })
+);
+
 app.use(auth);
+
+app.get(
+    '/stories/mine',
+    asyncRoute(async (q, s) => {
+        const result = await db().query(
+            `
+            SELECT
+                st.id,
+                st.user_id,
+                st.media,
+                st.caption,
+                st.visibility,
+                st.created_at,
+                st.expires_at,
+
+                (
+                    SELECT COUNT(*)::int
+                    FROM social.story_views sv
+                    WHERE sv.story_id = st.id
+                ) AS view_count
+
+            FROM social.stories st
+
+            WHERE st.user_id = $1
+              AND st.expires_at > now()
+
+            ORDER BY st.created_at DESC, st.id DESC
+            LIMIT 100
+            `,
+            [q.user.sub]
+        );
+
+        return s.json({
+            stories: result.rows
+        });
+    })
+);
+
+app.post(
+    '/stories',
+    asyncRoute(async (q, s) => {
+        const caption = typeof q.body.caption === 'string'
+            ? q.body.caption.trim()
+            : null;
+
+        const visibility = q.body.visibility ?? 'public';
+        const media = q.body.media;
+
+        if (!Array.isArray(media) || media.length < 1 || media.length > 10) {
+            return s.status(400).json({
+                error: {
+                    code: 'VALIDATION',
+                    message: 'A story must contain between 1 and 10 media items'
+                }
+            });
+        }
+
+        if (caption !== null && caption.length > 300) {
+            return s.status(400).json({
+                error: {
+                    code: 'VALIDATION',
+                    message: 'Story caption cannot exceed 300 characters'
+                }
+            });
+        }
+
+        if (!['public', 'private'].includes(visibility)) {
+            return s.status(400).json({
+                error: {
+                    code: 'VALIDATION',
+                    message: 'Visibility must be public or private'
+                }
+            });
+        }
+
+        const allowedMimeTypes = {
+            image: [
+                'image/jpeg',
+                'image/png',
+                'image/webp',
+                'image/gif'
+            ],
+            video: [
+                'video/mp4',
+                'video/quicktime',
+                'video/webm'
+            ]
+        };
+
+        const userStoragePrefix = `stories/${q.user.sub}/`;
+
+        for (const item of media) {
+            if (
+                !item ||
+                typeof item !== 'object' ||
+                Array.isArray(item)
+            ) {
+                return s.status(400).json({
+                    error: {
+                        code: 'VALIDATION',
+                        message: 'Each media item must be an object'
+                    }
+                });
+            }
+
+            if (!['image', 'video'].includes(item.type)) {
+                return s.status(400).json({
+                    error: {
+                        code: 'VALIDATION',
+                        message: 'Media type must be image or video'
+                    }
+                });
+            }
+
+            if (
+                typeof item.storagePath !== 'string' ||
+                !item.storagePath.startsWith(userStoragePrefix) ||
+                item.storagePath.includes('..') ||
+                item.storagePath.includes('\\')
+            ) {
+                return s.status(400).json({
+                    error: {
+                        code: 'VALIDATION',
+                        message: 'Invalid story media storage path'
+                    }
+                });
+            }
+
+            if (
+                typeof item.mimeType !== 'string' ||
+                !allowedMimeTypes[item.type].includes(item.mimeType)
+            ) {
+                return s.status(400).json({
+                    error: {
+                        code: 'VALIDATION',
+                        message: 'Unsupported story media MIME type'
+                    }
+                });
+            }
+        }
+
+        const result = await db().query(
+            `
+            INSERT INTO social.stories (
+                user_id,
+                media,
+                caption,
+                visibility
+            )
+            VALUES ($1, $2::jsonb, $3, $4)
+            RETURNING
+                id,
+                user_id,
+                media,
+                caption,
+                visibility,
+                created_at,
+                expires_at
+            `,
+            [
+                q.user.sub,
+                JSON.stringify(media),
+                caption,
+                visibility
+            ]
+        );
+
+        return s.status(201).json(result.rows[0]);
+    })
+);
+
+app.post(
+    '/stories/:id/view',
+    asyncRoute(async (q, s) => {
+        const storyId = q.params.id;
+
+        if (
+            !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(storyId)
+        ) {
+            return s.status(400).json({
+                error: {
+                    code: 'VALIDATION',
+                    message: 'Invalid story ID'
+                }
+            });
+        }
+
+        const result = await db().query(
+            `
+            WITH eligible AS (
+                SELECT id, user_id
+                FROM social.stories
+                WHERE id = $1
+                  AND expires_at > now()
+                  AND (
+                      visibility = 'public'
+                      OR user_id = $2
+                  )
+            ),
+            inserted AS (
+                INSERT INTO social.story_views (
+                    story_id,
+                    viewer_id
+                )
+                SELECT id, $2
+                FROM eligible
+                WHERE user_id <> $2
+                ON CONFLICT (story_id, viewer_id) DO NOTHING
+                RETURNING id
+            )
+            SELECT
+                e.id AS story_id,
+
+                (
+                    SELECT COUNT(*)::int
+                    FROM social.story_views sv
+                    WHERE sv.story_id = e.id
+                ) + (
+                    SELECT COUNT(*)::int
+                    FROM inserted
+                ) AS view_count,
+
+                CASE
+                    WHEN e.user_id = $2 THEN FALSE
+                    ELSE (
+                        EXISTS (
+                            SELECT 1
+                            FROM social.story_views sv
+                            WHERE sv.story_id = e.id
+                              AND sv.viewer_id = $2
+                        )
+                        OR EXISTS (
+                            SELECT 1 FROM inserted
+                        )
+                    )
+                END AS is_viewed_by_me,
+
+                EXISTS (
+                    SELECT 1 FROM inserted
+                ) AS view_recorded
+
+            FROM eligible e
+            `,
+            [storyId, q.user.sub]
+        );
+
+        if (!result.rowCount) {
+            return s.status(404).json({
+                error: {
+                    code: 'STORY_NOT_FOUND',
+                    message: 'Story not found or no longer available'
+                }
+            });
+        }
+
+        return s.json(result.rows[0]);
+    })
+);
+
+app.delete(
+    '/stories/:id',
+    asyncRoute(async (q, s) => {
+        const storyId = q.params.id;
+
+        if (
+            !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(storyId)
+        ) {
+            return s.status(400).json({
+                error: {
+                    code: 'VALIDATION',
+                    message: 'Invalid story ID'
+                }
+            });
+        }
+
+        const result = await db().query(
+            `
+            DELETE FROM social.stories
+            WHERE id = $1
+              AND user_id = $2
+            RETURNING id
+            `,
+            [storyId, q.user.sub]
+        );
+
+        if (!result.rowCount) {
+            return s.status(404).json({
+                error: {
+                    code: 'STORY_NOT_FOUND',
+                    message: 'Story not found'
+                }
+            });
+        }
+
+        return s.json({
+            message: 'Story deleted successfully',
+            storyId: result.rows[0].id
+        });
+    })
+);
 
 function validateRideSettings(settings) {
     if (
