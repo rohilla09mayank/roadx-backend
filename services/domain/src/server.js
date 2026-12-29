@@ -1,4 +1,4 @@
-const express = require('express');
+﻿const express = require('express');
 const {
     db,
     auth,
@@ -7,6 +7,13 @@ const {
     asyncRoute,
     errors
 } = require('../shared/src');
+const { randomUUID } = require('crypto');
+const {
+    createUploadUrl,
+    createDownloadUrl,
+    deleteObject,
+    getObjectMetadata,
+} = require('./storage/s3-client');
 const app = express(); app.use(express.json({ limit: '2mb' })); app.get('/health', (q, s) => s.json({ service: 'domain', status: 'ok' }));
 
 // Public Feed: accessible to guests and authenticated riders.
@@ -174,8 +181,484 @@ app.get(
     })
 );
 
-app.use(auth);
+// MEDIA_DOWNLOAD_URL_ENDPOINT
+app.get(
+    '/media/:mediaId/download-url',
+    optionalAuth,
+    asyncRoute(async (q, s) => {
+        const { mediaId } = q.params;
+        const userId = q.user ? q.user.sub : null;
 
+        const uuidPattern =
+            /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+        if (!uuidPattern.test(mediaId)) {
+            return s.status(400).json({
+                error: {
+                    code: 'VALIDATION',
+                    message: 'Invalid media ID',
+                },
+            });
+        }
+
+        const result = await db().query(
+            `
+            SELECT
+                mo.id,
+                mo.user_id,
+                mo.storage_path,
+                mo.mime_type,
+                mo.media_type,
+                mo.file_size_bytes,
+
+                (mo.user_id = $2::uuid) AS is_owner,
+
+                (
+                    EXISTS (
+                        SELECT 1
+                        FROM social.posts p
+                        CROSS JOIN LATERAL jsonb_array_elements(
+                            COALESCE(p.media, '[]'::jsonb)
+                        ) AS pm
+                        WHERE p.visibility = 'public'
+                          AND pm->>'storagePath' = mo.storage_path
+                    )
+                    OR
+                    EXISTS (
+                        SELECT 1
+                        FROM social.stories st
+                        CROSS JOIN LATERAL jsonb_array_elements(
+                            COALESCE(st.media, '[]'::jsonb)
+                        ) AS sm
+                        WHERE st.visibility = 'public'
+                          AND st.expires_at > now()
+                          AND sm->>'storagePath' = mo.storage_path
+                    )
+                ) AS is_publicly_referenced
+
+            FROM social.media_objects mo
+
+            WHERE mo.id = $1
+              AND mo.status = 'ready'
+            `,
+            [mediaId, userId]
+        );
+
+        if (result.rows.length === 0) {
+            return s.status(404).json({
+                error: {
+                    code: 'MEDIA_NOT_FOUND',
+                    message: 'Media not found or unavailable',
+                },
+            });
+        }
+
+        const media = result.rows[0];
+
+        if (!media.is_owner && !media.is_publicly_referenced) {
+            return s.status(403).json({
+                error: {
+                    code: 'MEDIA_ACCESS_DENIED',
+                    message: 'You do not have permission to access this media',
+                },
+            });
+        }
+
+        const download = await createDownloadUrl({
+            storagePath: media.storage_path,
+            expiresIn: 300,
+        });
+
+        return s.json({
+            media: {
+                id: media.id,
+                mediaType: media.media_type,
+                mimeType: media.mime_type,
+                fileSizeBytes: Number(media.file_size_bytes),
+            },
+            downloadUrl: download.downloadUrl,
+            expiresIn: download.expiresIn,
+        });
+    })
+);
+app.use(auth);
+// MEDIA_DELETE_ENDPOINT
+app.delete(
+    '/media/:mediaId',
+    asyncRoute(async (q, s) => {
+        const { mediaId } = q.params;
+        const userId = q.user.sub;
+
+        const uuidPattern =
+            /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+        if (!uuidPattern.test(mediaId)) {
+            return s.status(400).json({
+                error: {
+                    code: 'VALIDATION',
+                    message: 'Invalid media ID',
+                },
+            });
+        }
+
+        const result = await db().query(
+            `
+            SELECT
+                mo.id,
+                mo.storage_path,
+                mo.status,
+
+                (
+                    EXISTS (
+                        SELECT 1
+                        FROM social.posts p
+                        CROSS JOIN LATERAL jsonb_array_elements(
+                            COALESCE(p.media, '[]'::jsonb)
+                        ) AS pm
+                        WHERE pm->>'storagePath' = mo.storage_path
+                    )
+                    OR
+                    EXISTS (
+                        SELECT 1
+                        FROM social.stories st
+                        CROSS JOIN LATERAL jsonb_array_elements(
+                            COALESCE(st.media, '[]'::jsonb)
+                        ) AS sm
+                        WHERE sm->>'storagePath' = mo.storage_path
+                    )
+                ) AS is_attached
+
+            FROM social.media_objects mo
+
+            WHERE mo.id = $1
+              AND mo.user_id = $2
+            `,
+            [mediaId, userId]
+        );
+
+        if (result.rows.length === 0) {
+            return s.status(404).json({
+                error: {
+                    code: 'MEDIA_NOT_FOUND',
+                    message: 'Media not found',
+                },
+            });
+        }
+
+        const media = result.rows[0];
+
+        if (media.status === 'deleted') {
+            return s.json({
+                message: 'Media is already deleted',
+                mediaId,
+            });
+        }
+
+        if (media.is_attached) {
+            return s.status(409).json({
+                error: {
+                    code: 'MEDIA_IN_USE',
+                    message: 'Remove this media from its Post or Story before deleting it',
+                },
+            });
+        }
+
+        if (media.status !== 'ready' && media.status !== 'pending') {
+            return s.status(409).json({
+                error: {
+                    code: 'MEDIA_STATE_INVALID',
+                    message: 'Media cannot be deleted in its current state',
+                },
+            });
+        }
+
+        // Delete the storage object first.
+        await deleteObject(media.storage_path);
+
+        // Mark the database record as deleted.
+        const updated = await db().query(
+            `
+            UPDATE social.media_objects
+            SET status = 'deleted'
+            WHERE id = $1
+              AND user_id = $2
+              AND status = $3
+            RETURNING id, status
+            `,
+            [mediaId, userId, media.status]
+        );
+
+        if (updated.rows.length === 0) {
+            return s.status(409).json({
+                error: {
+                    code: 'MEDIA_STATE_CHANGED',
+                    message: 'Media state changed. Please retry.',
+                },
+            });
+        }
+
+        return s.json({
+            message: 'Media deleted successfully',
+            media: updated.rows[0],
+        });
+    })
+);
+
+
+// MEDIA_UPLOAD_URL_ENDPOINT
+app.post(
+    '/media/upload-url',
+    asyncRoute(async (q, s) => {
+        const {
+            purpose,
+            mediaType,
+            mimeType,
+            fileSizeBytes,
+        } = q.body || {};
+
+        const allowedMimeTypes = {
+            image: [
+                'image/jpeg',
+                'image/png',
+                'image/webp',
+                'image/gif',
+            ],
+            video: [
+                'video/mp4',
+                'video/quicktime',
+                'video/webm',
+            ],
+        };
+
+        const extensions = {
+            'image/jpeg': 'jpg',
+            'image/png': 'png',
+            'image/webp': 'webp',
+            'image/gif': 'gif',
+            'video/mp4': 'mp4',
+            'video/quicktime': 'mov',
+            'video/webm': 'webm',
+        };
+
+        const maxSizes = {
+            image: 15 * 1024 * 1024,
+            video: 100 * 1024 * 1024,
+        };
+
+        if (!['story', 'post', 'profile', 'journey'].includes(purpose)) {
+            return s.status(400).json({
+                error: {
+                    code: 'VALIDATION',
+                    message: 'Invalid media purpose',
+                },
+            });
+        }
+
+        if (!['image', 'video'].includes(mediaType)) {
+            return s.status(400).json({
+                error: {
+                    code: 'VALIDATION',
+                    message: 'Media type must be image or video',
+                },
+            });
+        }
+
+        if (
+            typeof mimeType !== 'string' ||
+            !allowedMimeTypes[mediaType].includes(mimeType)
+        ) {
+            return s.status(400).json({
+                error: {
+                    code: 'VALIDATION',
+                    message: 'Unsupported media MIME type',
+                },
+            });
+        }
+
+        if (purpose === 'profile' && mediaType !== 'image') {
+            return s.status(400).json({
+                error: {
+                    code: 'VALIDATION',
+                    message: 'Profile media must be an image',
+                },
+            });
+        }
+
+        if (
+            !Number.isSafeInteger(fileSizeBytes) ||
+            fileSizeBytes <= 0 ||
+            fileSizeBytes > maxSizes[mediaType]
+        ) {
+            return s.status(400).json({
+                error: {
+                    code: 'VALIDATION',
+                    message: `File size must be between 1 byte and ${maxSizes[mediaType]} bytes`,
+                },
+            });
+        }
+
+        const userId = q.user.sub;
+        const storagePath =
+            `${purpose}/${userId}/${randomUUID()}.${extensions[mimeType]}`;
+
+        const mediaId = randomUUID();
+
+        await db().query(
+            `
+            INSERT INTO social.media_objects (
+                id,
+                user_id,
+                purpose,
+                storage_path,
+                media_type,
+                mime_type,
+                file_size_bytes,
+                metadata,
+                status,
+                expires_at
+            )
+            VALUES (
+                $1, $2, $3, $4, $5, $6, $7,
+                '{}'::jsonb,
+                'pending',
+                now() + INTERVAL '24 hours'
+            )
+            `,
+            [
+                mediaId,
+                userId,
+                purpose,
+                storagePath,
+                mediaType,
+                mimeType,
+                fileSizeBytes,
+            ]
+        );
+
+        const upload = await createUploadUrl({
+            storagePath,
+            mimeType,
+            expiresIn: 300,
+        });
+
+        return s.status(201).json({
+            mediaId,
+            storagePath: upload.storagePath,
+            uploadUrl: upload.uploadUrl,
+            expiresIn: upload.expiresIn,
+            maxFileSizeBytes: maxSizes[mediaType],
+        });
+    })
+);
+
+
+app.post(
+    '/media/complete',
+    asyncRoute(async (q, s) => {
+        const { mediaId } = q.body || {};
+
+        const uuidPattern =
+            /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+        if (typeof mediaId !== 'string' || !uuidPattern.test(mediaId)) {
+            return s.status(400).json({
+                error: {
+                    code: 'VALIDATION',
+                    message: 'A valid mediaId is required',
+                },
+            });
+        }
+
+        const result = await db().query(
+            `
+            SELECT
+                id,
+                storage_path,
+                mime_type,
+                file_size_bytes,
+                status
+            FROM social.media_objects
+            WHERE id = $1
+              AND user_id = $2
+              AND status = 'pending'
+              AND expires_at > now()
+            `,
+            [mediaId, q.user.sub]
+        );
+
+        if (!result.rowCount) {
+            return s.status(404).json({
+                error: {
+                    code: 'MEDIA_NOT_FOUND',
+                    message: 'Pending media upload not found or expired',
+                },
+            });
+        }
+
+        const media = result.rows[0];
+        const actual = await getObjectMetadata(media.storage_path);
+
+        if (!actual) {
+            return s.status(409).json({
+                error: {
+                    code: 'UPLOAD_INCOMPLETE',
+                    message: 'Uploaded object was not found in storage',
+                },
+            });
+        }
+
+        if (
+            Number(actual.contentLength) !== Number(media.file_size_bytes) ||
+            actual.contentType !== media.mime_type
+        ) {
+            return s.status(409).json({
+                error: {
+                    code: 'MEDIA_METADATA_MISMATCH',
+                    message: 'Uploaded file size or MIME type does not match the upload request',
+                },
+            });
+        }
+
+        const updated = await db().query(
+            `
+            UPDATE social.media_objects
+            SET
+                status = 'ready',
+                uploaded_at = now()
+            WHERE id = $1
+              AND user_id = $2
+              AND status = 'pending'
+              AND expires_at > now()
+            RETURNING
+                id,
+                purpose,
+                storage_path,
+                media_type,
+                mime_type,
+                file_size_bytes,
+                status,
+                uploaded_at
+            `,
+            [mediaId, q.user.sub]
+        );
+
+        if (!updated.rowCount) {
+            return s.status(409).json({
+                error: {
+                    code: 'MEDIA_STATE_CHANGED',
+                    message: 'Media upload state changed. Please request a new upload if needed.',
+                },
+            });
+        }
+
+        return s.json({
+            message: 'Media upload verified successfully',
+            media: updated.rows[0],
+        });
+    })
+);
+
+// MEDIA_COMPLETE_ENDPOINT
 app.get(
     '/stories/mine',
     asyncRoute(async (q, s) => {
@@ -264,7 +747,7 @@ app.post(
             ]
         };
 
-        const userStoragePrefix = `stories/${q.user.sub}/`;
+        const userStoragePrefix = `story/${q.user.sub}/`;
 
         for (const item of media) {
             if (
@@ -2260,7 +2743,7 @@ app.post(
             }
         }
 
-        const result = await db().query(
+                const result = await db().query(
             `
             WITH inserted AS (
                 INSERT INTO social.post_comments (
@@ -2569,6 +3052,71 @@ app.post(
             }
         }
 
+        // Verify that every attached media object belongs to this rider,
+        // is ready, and was uploaded for the post purpose.
+        if (media.length > 0) {
+            const mediaIds = media.map((item) => item.mediaId);
+
+            if (
+                mediaIds.some((id) =>
+                    typeof id !== 'string' ||
+                    !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)
+                ) ||
+                new Set(mediaIds).size !== mediaIds.length
+            ) {
+                return s.status(400).json({
+                    error: {
+                        code: 'VALIDATION',
+                        message: 'Every post media item must have a unique valid mediaId'
+                    }
+                });
+            }
+
+            const verifiedMedia = await db().query(
+                `
+                SELECT id, storage_path, media_type, mime_type
+                FROM social.media_objects
+                WHERE id = ANY($1::uuid[])
+                  AND user_id = $2
+                  AND purpose = 'post'
+                  AND status = 'ready'
+                  AND expires_at > now()
+                `,
+                [mediaIds, q.user.sub]
+            );
+
+            if (verifiedMedia.rowCount !== media.length) {
+                return s.status(400).json({
+                    error: {
+                        code: 'INVALID_MEDIA',
+                        message: 'One or more media uploads are invalid, expired, or not ready'
+                    }
+                });
+            }
+
+            const verifiedById = new Map(
+                verifiedMedia.rows.map((item) => [item.id, item])
+            );
+
+            for (const item of media) {
+                const stored = verifiedById.get(item.mediaId);
+
+                if (
+                    !stored ||
+                    stored.storage_path !== item.storagePath ||
+                    stored.media_type !== item.type ||
+                    stored.mime_type !== item.mimeType
+                ) {
+                    return s.status(400).json({
+                        error: {
+                            code: 'INVALID_MEDIA',
+                            message: 'Post media metadata does not match the verified upload'
+                        }
+                    });
+                }
+            }
+        }
+
         const result = await db().query(
             `
             WITH inserted AS (
@@ -2641,3 +3189,9 @@ app.get(
     })
 );
 errors(app); app.listen(process.env.PORT || 3002, () => console.log('domain listening'));
+
+
+
+
+
+
